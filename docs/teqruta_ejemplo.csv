@@ -1,0 +1,3 @@
+id_linea,categoria,monto,proveedor,fecha
+VIAJE1-PEAJE,Peaje,2500,Autopista,2026-10-26
+VIAJE1-COMB,Combustible,13000,Estacion de servicio,2026-10-26
