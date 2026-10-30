@@ -5,23 +5,29 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import cl.duoc.teqgastos.model.AuditEvent
+import cl.duoc.teqgastos.model.AuthResult
+import cl.duoc.teqgastos.model.EconomicRate
 import cl.duoc.teqgastos.model.Expense
 import cl.duoc.teqgastos.model.Report
+import cl.duoc.teqgastos.model.User
 import cl.duoc.teqgastos.model.categories
+import cl.duoc.teqgastos.model.demoUsersSeed
 import cl.duoc.teqgastos.model.paymentMethods
+import cl.duoc.teqgastos.utils.SecurityUtils
 import cl.duoc.teqgastos.utils.money
 import java.io.File
+import java.math.BigDecimal
 import java.util.UUID
 
 /**
  * Helper de SQLite para la base de datos local "teqgastos.db".
- * Mantiene la persistencia de rendiciones, gastos, auditorías, pagos y exportaciones.
+ * Mantiene la persistencia de usuarios, rendiciones, gastos, auditorías, pagos, exportaciones e indicadores económicos.
  */
 class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
     companion object {
         const val DATABASE_NAME = "teqgastos.db"
-        const val DATABASE_VERSION = 1
+        const val DATABASE_VERSION = 3
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -30,12 +36,186 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         db.execSQL("CREATE TABLE audits(id INTEGER PRIMARY KEY AUTOINCREMENT,detail TEXT NOT NULL,actor TEXT NOT NULL,time INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE payments(id TEXT PRIMARY KEY,reportId TEXT UNIQUE NOT NULL,amount INTEGER NOT NULL,reference TEXT NOT NULL,actor TEXT NOT NULL,createdAt INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE exports(id TEXT PRIMARY KEY,actor TEXT NOT NULL,createdAt INTEGER NOT NULL,reportCount INTEGER NOT NULL)")
+        db.execSQL("CREATE TABLE users(id TEXT PRIMARY KEY,nombre TEXT NOT NULL,email TEXT UNIQUE NOT NULL,passwordHash TEXT NOT NULL,salt TEXT NOT NULL,rol TEXT NOT NULL,equipo TEXT NOT NULL,activo INTEGER NOT NULL DEFAULT 1)")
+        db.execSQL("CREATE TABLE economic_rates(code TEXT NOT NULL,date TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,fetchedAt INTEGER NOT NULL,PRIMARY KEY(code, date))")
+
         db.execSQL("CREATE INDEX ix_expenses_report ON expenses(reportId)")
         db.execSQL("CREATE INDEX ix_reports_owner ON reports(owner)")
+        db.execSQL("CREATE INDEX ix_users_email ON users(email)")
+        db.execSQL("CREATE INDEX ix_economic_rates ON economic_rates(code, date)")
+
+        seedUsers(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("Migration required")
+        if (oldVersion < 2) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,nombre TEXT NOT NULL,email TEXT UNIQUE NOT NULL,passwordHash TEXT NOT NULL,salt TEXT NOT NULL,rol TEXT NOT NULL,equipo TEXT NOT NULL,activo INTEGER NOT NULL DEFAULT 1)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS ix_users_email ON users(email)")
+            seedUsers(db)
+        }
+        if (oldVersion < 3) {
+            db.execSQL("CREATE TABLE IF NOT EXISTS economic_rates(code TEXT NOT NULL,date TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,fetchedAt INTEGER NOT NULL,PRIMARY KEY(code, date))")
+            db.execSQL("CREATE INDEX IF NOT EXISTS ix_economic_rates ON economic_rates(code, date)")
+        }
+    }
+
+    /**
+     * Asegura la creación de cuentas de prueba en la primera ejecución sin duplicados.
+     */
+    fun seedUsers(db: SQLiteDatabase) {
+        for (seed in demoUsersSeed) {
+            val cleanEmail = seed.email.lowercase().trim()
+            val cursor = db.rawQuery("SELECT id FROM users WHERE id = ? OR email = ?", arrayOf(seed.id, cleanEmail))
+            val exists = cursor.use { it.moveToFirst() }
+            if (!exists) {
+                val salt = SecurityUtils.generateSalt()
+                val passwordHash = SecurityUtils.hashPassword(seed.rawPassword, salt)
+                val values = ContentValues().apply {
+                    put("id", seed.id)
+                    put("nombre", seed.nombre)
+                    put("email", cleanEmail)
+                    put("passwordHash", passwordHash)
+                    put("salt", salt)
+                    put("rol", seed.rol)
+                    put("equipo", seed.equipo)
+                    put("activo", 1)
+                }
+                db.insert("users", null, values)
+            }
+        }
+    }
+
+    fun ensureUsersSeeded() {
+        try {
+            seedUsers(writableDatabase)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * Valida las credenciales de un usuario por correo y contraseña.
+     */
+    fun authenticateUser(email: String, password: String): AuthResult {
+        ensureUsersSeeded()
+        val cleanEmail = email.lowercase().trim()
+
+        readableDatabase.query("users", null, "email = ?", arrayOf(cleanEmail), null, null, null).use { c ->
+            if (!c.moveToFirst()) {
+                audit("SISTEMA_SEGURIDAD", "Intento de inicio de sesión con correo no registrado: $cleanEmail")
+                return AuthResult.Error("Credenciales incorrectas")
+            }
+
+            val id = c.getString(c.getColumnIndexOrThrow("id"))
+            val nombre = c.getString(c.getColumnIndexOrThrow("nombre"))
+            val userEmail = c.getString(c.getColumnIndexOrThrow("email"))
+            val storedHash = c.getString(c.getColumnIndexOrThrow("passwordHash"))
+            val salt = c.getString(c.getColumnIndexOrThrow("salt"))
+            val rol = c.getString(c.getColumnIndexOrThrow("rol"))
+            val equipo = c.getString(c.getColumnIndexOrThrow("equipo"))
+            val activo = c.getInt(c.getColumnIndexOrThrow("activo")) == 1
+
+            if (!activo) {
+                audit(id, "Intento de acceso a cuenta inactiva: $cleanEmail")
+                return AuthResult.Error("La cuenta se encuentra inactiva")
+            }
+
+            val isValid = SecurityUtils.verifyPassword(password, salt, storedHash)
+            return if (isValid) {
+                audit(id, "Inicio de sesión exitoso: $cleanEmail")
+                AuthResult.Success(User(id, nombre, userEmail, rol, equipo, activo))
+            } else {
+                audit("SISTEMA_SEGURIDAD", "Contraseña incorrecta para usuario: $cleanEmail")
+                AuthResult.Error("Credenciales incorrectas")
+            }
+        }
+    }
+
+    /**
+     * Obtiene un usuario por su ID.
+     */
+    fun getUserById(id: String): User? {
+        ensureUsersSeeded()
+        readableDatabase.query("users", null, "id = ?", arrayOf(id), null, null, null).use { c ->
+            if (c.moveToFirst()) {
+                return User(
+                    id = c.getString(c.getColumnIndexOrThrow("id")),
+                    nombre = c.getString(c.getColumnIndexOrThrow("nombre")),
+                    email = c.getString(c.getColumnIndexOrThrow("email")),
+                    rol = c.getString(c.getColumnIndexOrThrow("rol")),
+                    equipo = c.getString(c.getColumnIndexOrThrow("equipo")),
+                    activo = c.getInt(c.getColumnIndexOrThrow("activo")) == 1
+                )
+            }
+        }
+        return null
+    }
+
+    /**
+     * Guarda o reemplaza una tasa/indicador económico en la base de datos local.
+     */
+    fun saveEconomicRate(rate: EconomicRate) {
+        val values = ContentValues().apply {
+            put("code", rate.code.uppercase())
+            put("date", rate.date)
+            put("value", rate.value.toPlainString())
+            put("source", rate.source)
+            put("fetchedAt", rate.fetchedAt)
+        }
+        writableDatabase.insertWithOnConflict("economic_rates", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    /**
+     * Busca la tasa exacta para un código y fecha específica.
+     */
+    fun getEconomicRate(code: String, date: String): EconomicRate? {
+        readableDatabase.query(
+            "economic_rates",
+            null,
+            "code = ? AND date = ?",
+            arrayOf(code.uppercase(), date),
+            null, null, null
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val valStr = c.getString(c.getColumnIndexOrThrow("value"))
+                return EconomicRate(
+                    code = c.getString(c.getColumnIndexOrThrow("code")),
+                    date = c.getString(c.getColumnIndexOrThrow("date")),
+                    value = BigDecimal(valStr),
+                    source = c.getString(c.getColumnIndexOrThrow("source")),
+                    fetchedAt = c.getLong(c.getColumnIndexOrThrow("fetchedAt"))
+                )
+            }
+        }
+        return null
+    }
+
+    /**
+     * Busca la tasa más reciente registrada para la fecha dada o inmediatamente anterior.
+     */
+    fun getLatestEconomicRate(code: String, onOrBeforeDate: String? = null): EconomicRate? {
+        val selection = if (onOrBeforeDate != null) "code = ? AND date <= ?" else "code = ?"
+        val args = if (onOrBeforeDate != null) arrayOf(code.uppercase(), onOrBeforeDate) else arrayOf(code.uppercase())
+        readableDatabase.query(
+            "economic_rates",
+            null,
+            selection,
+            args,
+            null, null,
+            "date DESC",
+            "1"
+        ).use { c ->
+            if (c.moveToFirst()) {
+                val valStr = c.getString(c.getColumnIndexOrThrow("value"))
+                return EconomicRate(
+                    code = c.getString(c.getColumnIndexOrThrow("code")),
+                    date = c.getString(c.getColumnIndexOrThrow("date")),
+                    value = BigDecimal(valStr),
+                    source = c.getString(c.getColumnIndexOrThrow("source")),
+                    fetchedAt = c.getLong(c.getColumnIndexOrThrow("fetchedAt"))
+                )
+            }
+        }
+        return null
     }
 
     fun audit(actor: String, info: String) {

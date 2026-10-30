@@ -4,11 +4,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import cl.duoc.teqgastos.model.Expense
@@ -16,6 +19,7 @@ import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.categories
 import cl.duoc.teqgastos.model.paymentMethods
 import cl.duoc.teqgastos.ui.components.ChoiceDropdown
+import cl.duoc.teqgastos.utils.money
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -43,7 +47,7 @@ fun ExpenseEditorScreen(
     val context = LocalContext.current
 
     var category by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.category ?: categories[0]) }
-    var amount by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.amount?.toString() ?: "") }
+    var amountStr by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.amount?.toString() ?: "") }
     var provider by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.provider ?: "") }
     var date by remember(expenseToEdit) {
         mutableStateOf(
@@ -51,12 +55,13 @@ fun ExpenseEditorScreen(
         )
     }
     var method by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.paymentMethod ?: paymentMethods[0]) }
-    var currency by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.currency ?: "CLP") }
-    var rate by remember(expenseToEdit) {
+    // Moneda por defecto CLP según requerimiento técnico
+    val currency = remember(expenseToEdit) { expenseToEdit?.currency ?: "CLP" }
+    var rateStr by remember(expenseToEdit) {
         mutableStateOf(
             if (expenseToEdit != null && expenseToEdit.currency != "CLP" && expenseToEdit.rate > 0) {
                 expenseToEdit.rate.toString()
-            } else ""
+            } else "1.0"
         )
     }
     var notes by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.notes ?: "") }
@@ -68,47 +73,73 @@ fun ExpenseEditorScreen(
             if (ok) receipt = pendingPath else pendingPath = ""
         }
 
+    val amountLong = amountStr.toLongOrNull() ?: 0L
+
     Column(
-        Modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        Modifier
+            .verticalScroll(rememberScrollState())
+            .padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(if (isEditing) "Editar gasto" else "Agregar gasto", style = MaterialTheme.typography.titleLarge)
+        Text(
+            if (isEditing) "Editar gasto" else "Agregar gasto en CLP",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold
+        )
 
         ChoiceDropdown("Categoría", category, categories) { category = it }
 
-        OutlinedTextField(
-            value = amount,
-            onValueChange = { amount = it.filter { ch -> ch.isDigit() } },
-            label = { Text("Monto (número entero)") },
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        ChoiceDropdown("Moneda", currency, listOf("CLP", "USD", "UF")) { currency = it }
-
-        if (currency != "CLP") {
+        // Campo de Monto en Pesos Chilenos ($ CLP)
+        Column {
             OutlinedTextField(
-                value = rate,
-                onValueChange = { rate = it },
-                label = { Text("Tasa CLP por unidad · manual de demostración") },
+                value = amountStr,
+                onValueChange = { amountStr = it.filter { ch -> ch.isDigit() } },
+                label = { Text("Monto en Pesos Chilenos ($ CLP)") },
+                prefix = { Text("$ ") },
+                suffix = { Text("CLP") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth()
             )
-            Text(
-                "No consulta aún la fuente pública requerida por el caso.",
-                style = MaterialTheme.typography.labelSmall
-            )
+            if (amountLong > 0) {
+                Text(
+                    text = "Monto a registrar: ${money(amountLong)} CLP",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                )
+            }
+        }
+
+        // Si se trata de un gasto editado que venía originalmente en otra moneda, se conservan sus datos
+        if (currency != "CLP") {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("Gasto emitido en moneda extranjera: $currency", fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = rateStr,
+                        onValueChange = { rateStr = it },
+                        label = { Text("Tasa de referencia ($currency a CLP)") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
         }
 
         OutlinedTextField(
             value = provider,
             onValueChange = { provider = it },
             label = { Text("Proveedor") },
+            placeholder = { Text("ej. Copec, Shell, Restaurant, etc.") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
 
         OutlinedTextField(
             value = date,
             onValueChange = { date = it },
-            label = { Text("Fecha AAAA-MM-DD") },
+            label = { Text("Fecha del gasto (AAAA-MM-DD)") },
+            singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -117,41 +148,48 @@ fun ExpenseEditorScreen(
         OutlinedTextField(
             value = notes,
             onValueChange = { notes = it },
-            label = { Text("Descripción (opcional)") },
+            label = { Text("Notas / Descripción (opcional)") },
             modifier = Modifier.fillMaxWidth()
         )
 
-        OutlinedButton(onClick = {
-            try {
-                val directory = File(context.filesDir, "receipts").apply { mkdirs() }
-                val file = File(directory, "${System.currentTimeMillis()}.jpg")
-                pendingPath = file.absolutePath
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                takePictureLauncher.launch(uri)
-            } catch (e: Exception) {
-                setNotice("Error al abrir cámara: ${e.message ?: "no disponible"}")
-            }
-        }) {
-            Text(if (receipt.isBlank()) "Fotografiar comprobante" else "Volver a fotografiar")
+        // Captura de comprobante con cámara
+        OutlinedButton(
+            onClick = {
+                try {
+                    val directory = File(context.filesDir, "receipts").apply { mkdirs() }
+                    val file = File(directory, "${System.currentTimeMillis()}.jpg")
+                    pendingPath = file.absolutePath
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+                    takePictureLauncher.launch(uri)
+                } catch (e: Exception) {
+                    setNotice("Error al abrir la cámara: ${e.message ?: "no disponible"}")
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(if (receipt.isBlank()) "📷 Fotografiar comprobante" else "📷 Volver a fotografiar comprobante")
         }
 
         if (receipt.isNotBlank()) {
-            Text("Comprobante guardado de manera privada", style = MaterialTheme.typography.labelSmall)
+            Text(
+                "✓ Comprobante fotografiado y almacenado localmente",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
 
         Button(
             onClick = {
                 try {
-                    val v = amount.toLongOrNull() ?: 0L
-                    require(v > 0) { "El monto debe ser un entero mayor a 0" }
+                    require(amountLong > 0) { "El monto debe ser mayor a $0 CLP" }
                     require(provider.isNotBlank()) { "Ingrese el nombre del proveedor" }
-                    require(date.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) { "Fecha inválida (formato AAAA-MM-DD)" }
-                    val parsedRate = if (currency == "CLP") 1.0 else rate.toDoubleOrNull() ?: 0.0
+                    require(date.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) { "Fecha inválida (usar formato AAAA-MM-DD)" }
+                    val parsedRate = if (currency == "CLP") 1.0 else rateStr.toDoubleOrNull() ?: 0.0
                     require(currency == "CLP" || parsedRate > 0) { "Ingrese una tasa de cambio válida mayor a 0" }
 
                     onSaveExpense(
                         category,
-                        v,
+                        amountLong,
                         currency,
                         provider,
                         date,
@@ -161,15 +199,15 @@ fun ExpenseEditorScreen(
                         parsedRate
                     )
                 } catch (e: Exception) {
-                    setNotice(e.message ?: "No se pudo guardar")
+                    setNotice(e.message ?: "No se pudo guardar el gasto")
                 }
             },
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (isEditing) "Guardar cambios" else "Guardar gasto offline")
+            Text(if (isEditing) "Guardar cambios" else "Guardar gasto en CLP")
         }
 
-        TextButton(onClick = onBack) { Text("Volver") }
+        TextButton(onClick = onBack, modifier = Modifier.fillMaxWidth()) { Text("Volver") }
         Spacer(Modifier.height(12.dp))
     }
 }
