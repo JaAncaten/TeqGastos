@@ -418,6 +418,41 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         return id
     }
 
+    fun updateReport(reportId: String, title: String, center: String) {
+        require(title.isNotBlank() && center.isNotBlank()) { "Título y centro de costo no pueden estar vacíos" }
+        val values = ContentValues().apply {
+            put("description", title.trim())
+            put("center", center.trim())
+        }
+        val rows = writableDatabase.update(
+            "reports",
+            values,
+            "id=? AND state=?",
+            arrayOf(reportId, "BORRADOR")
+        )
+        require(rows > 0) { "Solo se pueden editar rendiciones en estado BORRADOR" }
+        audit("SISTEMA_EDIT", "Rendición editada: $reportId")
+    }
+
+    fun deleteReport(reportId: String, owner: String) {
+        val report = reports(owner).firstOrNull { it.id == reportId }
+        require(report != null && report.state == "BORRADOR") { "Solo se pueden eliminar rendiciones propias en estado BORRADOR" }
+
+        val expensesList = expenses(reportId)
+        for (exp in expensesList) {
+            exp.receiptPath.takeIf { it.isNotBlank() }?.let { path ->
+                try {
+                    File(path).delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        writableDatabase.delete("expenses", "reportId = ?", arrayOf(reportId))
+        writableDatabase.delete("reports", "id = ? AND owner = ?", arrayOf(reportId, owner))
+        audit(owner, "Rendición eliminada: $reportId")
+    }
+
     fun expenses(reportId: String? = null): List<Expense> {
         val out = mutableListOf<Expense>()
         val selection = if (reportId == null) null else "reportId=?"
@@ -505,6 +540,38 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         return id
     }
 
+    fun saveRemoteExpenseLocally(expense: Expense) {
+        val localExp = getExpenseById(expense.id)
+        val localReceipt = localExp?.receiptPath?.takeIf { it.isNotBlank() && File(it).exists() }
+
+        val cv = ContentValues().apply {
+            put("id", expense.id)
+            put("reportId", expense.reportId)
+            put("owner", expense.owner)
+            put("category", expense.category)
+            put("amount", expense.amount)
+            put("currency", expense.currency)
+            put("provider", expense.provider)
+            put("expenseDate", expense.expenseDate)
+            put("paymentMethod", expense.paymentMethod)
+            put("receiptPath", localReceipt ?: expense.receiptPath)
+            put("state", expense.state)
+            put("syncState", "SINCRONIZADO")
+            put("sourceKey", if (expense.sourceKey.isBlank()) null else expense.sourceKey)
+            put("rate", expense.rate)
+            put("converted", expense.converted)
+            put("notes", expense.notes)
+        }
+        writableDatabase.insertWithOnConflict("expenses", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun updateExpenseReceiptPathDirectly(expenseId: String, receiptPath: String) {
+        val cv = ContentValues().apply {
+            put("receiptPath", receiptPath)
+        }
+        writableDatabase.update("expenses", cv, "id = ?", arrayOf(expenseId))
+    }
+
     fun updateExpense(
         report: Report,
         expenseId: String,
@@ -556,10 +623,19 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         actor: String
     ) {
         require(report.state == "BORRADOR") { "Solo se pueden modificar comprobantes de rendiciones en estado BORRADOR" }
-        require(receiptPath.isNotBlank()) { "Ruta de comprobante inválida" }
+
+        val targetExpense = getExpenseById(expenseId)
+        if (receiptPath.isBlank()) {
+            targetExpense?.receiptPath?.takeIf { it.isNotBlank() }?.let { path ->
+                try {
+                    File(path).delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
 
         val values = ContentValues().apply {
-            put("receiptPath", receiptPath)
+            put("receiptPath", if (receiptPath.isBlank()) "" else receiptPath)
         }
 
         val rows = writableDatabase.update(
@@ -569,7 +645,7 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
             arrayOf(expenseId, report.id)
         )
         require(rows > 0) { "No se encontró el gasto a actualizar" }
-        audit(actor, "Comprobante adjuntado/actualizado en gasto: $expenseId")
+        audit(actor, if (receiptPath.isBlank()) "Comprobante eliminado en gasto: $expenseId" else "Comprobante adjuntado/actualizado en gasto: $expenseId")
     }
 
     fun deleteExpense(
@@ -622,6 +698,16 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
             arrayOf(reportId, "ENVIO_PENDIENTE")
         )
         audit("SISTEMA_DEMO", "Recepción simulada: $reportId")
+    }
+
+    fun updateReportState(reportId: String, newState: String) {
+        writableDatabase.update(
+            "reports",
+            ContentValues().apply { put("state", newState) },
+            "id=?",
+            arrayOf(reportId)
+        )
+        audit("SISTEMA_SYNC", "Estado de rendición actualizado a $newState: $reportId")
     }
 
     fun decide(report: Report, actor: String, decision: String, reason: String) {

@@ -1,7 +1,9 @@
 package cl.duoc.teqgastos.ui.screens
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -9,16 +11,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import cl.duoc.teqgastos.model.Expense
 import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.categories
 import cl.duoc.teqgastos.model.paymentMethods
 import cl.duoc.teqgastos.ui.components.ChoiceDropdown
+import cl.duoc.teqgastos.ui.components.ReceiptPreviewDialog
 import cl.duoc.teqgastos.utils.Validations
 import cl.duoc.teqgastos.utils.money
 import java.io.File
@@ -68,11 +73,78 @@ fun ExpenseEditorScreen(
     var notes by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.notes ?: "") }
     var receipt by remember(expenseToEdit) { mutableStateOf(expenseToEdit?.receiptPath ?: "") }
     var pendingPath by remember { mutableStateOf("") }
+    var stagingReceiptPath by remember { mutableStateOf("") }
+    var showPreviewDialog by remember { mutableStateOf(false) }
 
     val takePictureLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
-            if (ok) receipt = pendingPath else pendingPath = ""
+            if (ok && pendingPath.isNotBlank()) {
+                stagingReceiptPath = pendingPath
+                showPreviewDialog = true
+            } else {
+                pendingPath = ""
+            }
         }
+
+    val pickImageLauncher =
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                try {
+                    val directory = File(context.filesDir, "receipts").apply { mkdirs() }
+                    val file = File(directory, "gallery_${System.currentTimeMillis()}.jpg")
+                    context.contentResolver.openInputStream(uri)?.use { inputStream ->
+                        file.outputStream().use { outputStream ->
+                            inputStream.copyTo(outputStream)
+                        }
+                    }
+                    stagingReceiptPath = file.absolutePath
+                    showPreviewDialog = true
+                } catch (e: Exception) {
+                    setNotice("Error al cargar imagen de la galería: ${e.message}")
+                }
+            }
+        }
+
+    val launchCamera = {
+        try {
+            val directory = File(context.filesDir, "receipts").apply { mkdirs() }
+            val file = File(directory, "cam_${System.currentTimeMillis()}.jpg")
+            pendingPath = file.absolutePath
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
+            takePictureLauncher.launch(uri)
+        } catch (e: Exception) {
+            setNotice("Error al abrir la cámara: ${e.message ?: "no disponible"}")
+        }
+    }
+
+    val launchGallery = {
+        pickImageLauncher.launch("image/*")
+    }
+
+    if (showPreviewDialog && stagingReceiptPath.isNotBlank()) {
+        ReceiptPreviewDialog(
+            imagePath = stagingReceiptPath,
+            onConfirm = {
+                receipt = stagingReceiptPath
+                showPreviewDialog = false
+                stagingReceiptPath = ""
+            },
+            onRetakeCamera = {
+                showPreviewDialog = false
+                stagingReceiptPath = ""
+                launchCamera()
+            },
+            onSelectGallery = {
+                showPreviewDialog = false
+                stagingReceiptPath = ""
+                launchGallery()
+            },
+            onCancel = {
+                showPreviewDialog = false
+                stagingReceiptPath = ""
+            }
+        )
+    }
 
     val amountLong = amountStr.toLongOrNull() ?: 0L
     val currentCap = Validations.getCategoryCap(category)
@@ -173,27 +245,66 @@ fun ExpenseEditorScreen(
             modifier = Modifier.fillMaxWidth()
         )
 
-        // Captura de comprobante con cámara
-        OutlinedButton(
-            onClick = {
-                try {
-                    val directory = File(context.filesDir, "receipts").apply { mkdirs() }
-                    val file = File(directory, "${System.currentTimeMillis()}.jpg")
-                    pendingPath = file.absolutePath
-                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.files", file)
-                    takePictureLauncher.launch(uri)
-                } catch (e: Exception) {
-                    setNotice("Error al abrir la cámara: ${e.message ?: "no disponible"}")
-                }
-            },
+        // Sección de Comprobante con las 3 alternativas
+        Text("Comprobante de Gasto (Obligatorio para enviar rendición)", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (receipt.isBlank()) "📷 Fotografiar comprobante" else "📷 Volver a fotografiar comprobante")
+            OutlinedButton(
+                onClick = launchCamera,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("📷 Cámara", fontSize = 12.sp)
+            }
+
+            OutlinedButton(
+                onClick = launchGallery,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("🖼️ Galería", fontSize = 12.sp)
+            }
+
+            OutlinedButton(
+                onClick = {
+                    try {
+                        val directory = File(context.filesDir, "receipts").apply { mkdirs() }
+                        val testFile = File(directory, "test_receipt_demo.jpg")
+                        if (!testFile.exists()) {
+                            testFile.writeText("TEQGASTOS_TEST_RECEIPT_DEMO_CONTENT")
+                        }
+                        stagingReceiptPath = testFile.absolutePath
+                        showPreviewDialog = true
+                    } catch (e: Exception) {
+                        setNotice("Error al asignar fotografía de prueba: ${e.message}")
+                    }
+                },
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("🧪 Prueba", fontSize = 12.sp)
+            }
         }
 
         if (receipt.isNotBlank()) {
+            val bitmap = remember(receipt) {
+                try {
+                    BitmapFactory.decodeFile(receipt)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "Vista previa del comprobante",
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                )
+            }
             Text(
-                "✓ Comprobante fotografiado y almacenado localmente",
+                "✓ Comprobante asociado: ${File(receipt).name}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary
             )

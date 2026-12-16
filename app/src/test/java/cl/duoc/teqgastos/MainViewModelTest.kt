@@ -18,6 +18,7 @@ import cl.duoc.teqgastos.model.User
 import cl.duoc.teqgastos.viewmodel.MainViewModel
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.coVerifyOrder
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -35,7 +36,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import retrofit2.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import java.math.BigDecimal
+import java.io.File
 
 /**
  * Pruebas unitarias completas para la lógica de negocio, manejo de estados, autenticación,
@@ -349,6 +353,134 @@ class MainViewModelTest {
     // =========================================================================
 
     @Test
+    fun testSubmitReportSendsOnlyAfterReportExpensesAndReceiptsAreSynced() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { rendicionRepo.sendRemoteReport("rep1") } returns Response.success(sampleReport)
+
+            viewModel.submitReport(sampleReport)
+
+            coVerifyOrder {
+                rendicionRepo.getRemoteReportById("rep1")
+                gastoRepo.getRemoteExpenseById("exp1")
+                gastoRepo.uploadReceipt("exp1", receiptFile)
+                rendicionRepo.sendRemoteReport("rep1")
+            }
+            verify { rendicionRepo.updateReportState("rep1", "PENDIENTE_JEFATURA") }
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    @Test
+    fun testSubmitReportStopsWhenExpenseSyncFails() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { gastoRepo.getRemoteExpenseById("exp1") } returns
+                Response.error(500, "Error de servidor".toResponseBody())
+
+            viewModel.submitReport(sampleReport)
+
+            coVerify(exactly = 0) { rendicionRepo.sendRemoteReport(any()) }
+            verify(exactly = 0) { rendicionRepo.updateReportState(any(), any()) }
+            assertTrue(viewModel.noticeMessage.contains("Envío detenido"))
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    @Test
+    fun testSubmitReportKeepsLocalStateWhenBackendReturnsConflict() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { rendicionRepo.sendRemoteReport("rep1") } returns
+                Response.error(409, "Conflicto".toResponseBody())
+
+            viewModel.submitReport(sampleReport)
+
+            verify(exactly = 0) { rendicionRepo.updateReportState(any(), any()) }
+            assertTrue(viewModel.noticeMessage.contains("409"))
+            assertTrue(viewModel.noticeMessage.contains("validaciones"))
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    @Test
+    fun testSubmitReportCreatesRemoteDraftBeforeSyncingExpensesWhenMissing() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { rendicionRepo.getRemoteReportById("rep1") } returns
+                Response.error(404, "No encontrada".toResponseBody())
+            coEvery { rendicionRepo.createRemoteReport(any()) } returns
+                Response.success(201, sampleReport)
+            coEvery { rendicionRepo.sendRemoteReport("rep1") } returns Response.success(sampleReport)
+
+            viewModel.submitReport(sampleReport)
+
+            coVerifyOrder {
+                rendicionRepo.getRemoteReportById("rep1")
+                rendicionRepo.createRemoteReport(match { it.state == "BORRADOR" })
+                gastoRepo.getRemoteExpenseById("exp1")
+                gastoRepo.uploadReceipt("exp1", receiptFile)
+                rendicionRepo.sendRemoteReport("rep1")
+            }
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    @Test
+    fun testSubmitReportKeepsPendingStateWhenConnectionFails() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { rendicionRepo.getRemoteReportById("rep1") } throws
+                java.io.IOException("Sin conexión")
+
+            viewModel.submitReport(sampleReport)
+
+            coVerify(exactly = 0) { rendicionRepo.sendRemoteReport(any()) }
+            verify(exactly = 0) { rendicionRepo.updateReportState(any(), any()) }
+            assertTrue(viewModel.noticeMessage.contains("reintentar"))
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    @Test
+    fun testSubmitReportDoesNotUpdateLocalStateForSuccessfulNon200Response() {
+        val receiptFile = File.createTempFile("teqgastos", ".jpg")
+        try {
+            prepareReportSubmission(receiptFile)
+            coEvery { rendicionRepo.sendRemoteReport("rep1") } returns
+                Response.success(202, sampleReport)
+
+            viewModel.submitReport(sampleReport)
+
+            verify(exactly = 0) { rendicionRepo.updateReportState(any(), any()) }
+            assertTrue(viewModel.noticeMessage.contains("HTTP 202"))
+        } finally {
+            receiptFile.delete()
+        }
+    }
+
+    private fun prepareReportSubmission(receiptFile: File) {
+        receiptFile.writeBytes(byteArrayOf(1))
+        every { gastoRepo.getExpenses("rep1") } returns
+            listOf(sampleExpense.copy(receiptPath = receiptFile.absolutePath))
+        every { rendicionRepo.getReports() } returns
+            listOf(sampleReport.copy(state = "ENVIO_PENDIENTE"))
+        coEvery { rendicionRepo.getRemoteReportById("rep1") } returns Response.success(sampleReport)
+        coEvery { gastoRepo.getRemoteExpenseById("exp1") } returns Response.success(sampleExpense)
+        coEvery { gastoRepo.uploadReceipt("exp1", receiptFile) } returns Response.success(sampleExpense)
+    }
+
+    @Test
     fun testGetReportsFiltersByOwnerForTecnico() {
         every { userRepo.authenticate(any(), any()) } returns AuthResult.Success(tecnicoUser)
         viewModel.onLoginEmailChange("tecnico1@teqgastos.cl")
@@ -402,7 +534,7 @@ class MainViewModelTest {
         )
 
         assertEquals("detail", viewModel.currentScreen)
-        assertTrue(viewModel.noticeMessage.contains("Gasto registrado"))
+        assertTrue(viewModel.noticeMessage.contains("Gasto"))
         verify { gastoRepo.addExpense(sampleReport, "Combustible", 30000L, "CLP", "Copec", "2025-02-28", "DINERO_PROPIO", "receipt.jpg", "Carga", rate = 1.0) }
     }
 

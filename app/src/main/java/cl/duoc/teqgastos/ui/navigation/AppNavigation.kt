@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 fun AppNavigation(viewModel: MainViewModel) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val user = viewModel.currentUser
     val screen = viewModel.currentScreen
     val notice = viewModel.noticeMessage
@@ -141,7 +142,7 @@ fun AppNavigation(viewModel: MainViewModel) {
                             )
 
                             "pending_reports" -> PendingReportsScreen(
-                                pendingReports = reports.filter { it.state == "PENDIENTE_JEFATURA" },
+                                pendingReports = viewModel.remotePendingReports.ifEmpty { reports.filter { it.state == "PENDIENTE_JEFATURA" } },
                                 getExpensesForReport = { viewModel.getExpenses(it) },
                                 onSelectReport = { viewModel.selectReport(it.id) }
                             )
@@ -160,6 +161,7 @@ fun AppNavigation(viewModel: MainViewModel) {
 
                             "detail" -> if (currentReport != null) {
                                 DetailScreen(
+                                    decisionHistory = viewModel.decisionHistory,
                                     report = currentReport,
                                     expenses = viewModel.getExpenses(currentReport.id),
                                     user = user,
@@ -171,7 +173,12 @@ fun AppNavigation(viewModel: MainViewModel) {
                                     onReceiptUpdated = { exp, newPath ->
                                         viewModel.updateExpenseReceipt(currentReport, exp.id, newPath)
                                     },
+                                    onDownloadReceipt = { exp, callback ->
+                                        viewModel.downloadReceiptFromServer(exp, context, callback)
+                                    },
                                     onSubmitReport = { viewModel.submitReport(currentReport) },
+                                    onUpdateReport = { title, center -> viewModel.updateReport(currentReport, title, center) },
+                                    onDeleteReport = { viewModel.deleteReport(currentReport) },
                                     onDemoDeliver = { viewModel.demoDeliver(currentReport.id) },
                                     onApproveOrReject = { decision, reason ->
                                         viewModel.approveOrReject(currentReport, decision, reason)

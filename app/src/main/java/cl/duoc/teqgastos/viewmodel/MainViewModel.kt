@@ -24,6 +24,7 @@ import cl.duoc.teqgastos.model.ExportRecord
 import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.User
 import kotlinx.coroutines.launch
+import java.io.File
 import java.math.BigDecimal
 
 /**
@@ -38,6 +39,18 @@ class MainViewModel(
     val economicRateRepository: EconomicRateRepository,
     val sessionManager: SessionManager
 ) : ViewModel() {
+
+
+    // Consultar si una rendición ya tiene un pago registrado.
+    fun isPaid(reportId: String): Boolean {
+        return rendicionRepository.isPaid(reportId)
+    }
+
+    // Obtener los registros de auditoría.
+    fun getAuditEvents(): List<AuditEvent> {
+        return auditoriaRepository.getAuditEvents()
+    }
+
 
     var currentUser by mutableStateOf<User?>(null)
         private set
@@ -105,8 +118,36 @@ class MainViewModel(
     var customFilterCenter by mutableStateOf("TODOS")
     var customFilterExportStatus by mutableStateOf("PENDIENTES")
 
+    // Estado de Rendiciones Pendientes para Jefatura (Remotas / TiDB Cloud)
+    var remotePendingReports by mutableStateOf<List<Report>>(emptyList())
+        private set
+
+    var isSubmittingDecision by mutableStateOf(false)
+        private set
+
+    var decisionHistory by mutableStateOf<
+            List<cl.duoc.teqgastos.data.remote.dto.ReportDecisionResponse>
+            >(emptyList())
+        private set
+
     init {
         restoreSession()
+    }
+
+    fun loadPendingReportsForJefatura() {
+        val user = currentUser
+        if (user?.rol != "JEFATURA") return
+
+        viewModelScope.launch {
+            try {
+                val remoteReports = rendicionRepository.getRemoteReports()
+                remotePendingReports = remoteReports.filter { it.state == "PENDIENTE_JEFATURA" }
+            } catch (e: Exception) {
+                val localReports = rendicionRepository.getReports(null)
+                remotePendingReports = localReports.filter { it.state == "PENDIENTE_JEFATURA" }
+                noticeMessage = "⚠️ Sin conexión con el servidor. Mostrando rendiciones pendientes locales."
+            }
+        }
     }
 
     /**
@@ -121,6 +162,7 @@ class MainViewModel(
                 currentScreen = "home"
                 noticeMessage = "Sesión restaurada como ${user.nombre}"
                 loadExportData()
+                if (user.rol == "JEFATURA") loadPendingReportsForJefatura()
             } else {
                 sessionManager.clearSession()
                 currentUser = null
@@ -189,6 +231,7 @@ class MainViewModel(
                 loginError = ""
                 noticeMessage = "Sesión iniciada correctamente"
                 loadExportData()
+                if (user.rol == "JEFATURA") loadPendingReportsForJefatura()
             }
             is AuthResult.Error -> {
                 loginError = result.message
@@ -217,6 +260,7 @@ class MainViewModel(
             currentUser = user
             currentScreen = "home"
             loadExportData()
+            if (user.rol == "JEFATURA") loadPendingReportsForJefatura()
         }
     }
 
@@ -368,12 +412,20 @@ class MainViewModel(
             loadExportData()
         }
 
+        if (screen == "pending_reports" && user.rol == "JEFATURA") {
+            loadPendingReportsForJefatura()
+        }
+
         currentScreen = screen
     }
 
     fun selectReport(reportId: String) {
         currentReportId = reportId
         currentScreen = "detail"
+
+        if (currentUser?.rol == "JEFATURA") {
+            loadDecisionHistory(reportId)
+        }
     }
 
     fun startAddExpense() {
@@ -443,23 +495,85 @@ class MainViewModel(
                 return@runAction
             }
 
-            // 3. Enviar la rendición al backend
+            // 3. Crear en el backend mediante POST (con control de duplicados)
             viewModelScope.launch {
                 try {
-                    val response = rendicionRepository.syncReport(report)
-
-                    if (response.isSuccessful) {
-                        setNotice("Rendición guardada y sincronizada con el servidor")
+                    val checkRes = rendicionRepository.getRemoteReportById(report.id)
+                    val response = if (checkRes.isSuccessful) {
+                        checkRes // Ya existe en el backend, no repetir POST
                     } else {
-                        setNotice(
-                            "Rendición guardada localmente. Error del servidor: ${response.code()}"
-                        )
+                        rendicionRepository.createRemoteReport(report)
                     }
 
+                    if (response.isSuccessful) {
+                        setNotice("✓ Rendición creada y sincronizada con el servidor (POST)")
+                    } else {
+                        setNotice("⚠️ Rendición guardada localmente. Error al sincronizar: ${response.code()}")
+                    }
                 } catch (e: Exception) {
-                    setNotice(
-                        "Rendición guardada localmente. No se pudo conectar con el servidor."
-                    )
+                    setNotice("⚠️ Rendición guardada localmente. Sin conexión con el servidor (pendiente).")
+                }
+            }
+        }
+    }
+
+
+    fun updateReport(report: Report, title: String, center: String) {
+        val user = currentUser ?: return
+        runAction {
+            rendicionRepository.updateReport(report.id, title, center)
+            setNotice("✓ Rendición actualizada localmente")
+            reload()
+
+            val updatedReport = rendicionRepository
+                .getReports(user.id)
+                .firstOrNull { it.id == report.id } ?: report
+
+            viewModelScope.launch {
+                try {
+                    val response = rendicionRepository.syncReport(updatedReport)
+                    if (response.isSuccessful) {
+                        setNotice("✓ Rendición actualizada y sincronizada con el servidor (PUT)")
+                        reload()
+                    } else {
+                        setNotice("⚠️ Rendición actualizada localmente, pero falló la sincronización (Error ${response.code()})")
+                        reload()
+                    }
+                } catch (e: Exception) {
+                    setNotice("⚠️ Rendición actualizada localmente. Sin conexión con el servidor.")
+                    reload()
+                }
+            }
+        }
+    }
+
+    fun deleteReport(report: Report) {
+        val user = currentUser ?: return
+        if (report.owner != user.id || report.state != "BORRADOR") {
+            setNotice("No se puede eliminar esta rendición")
+            return
+        }
+
+        runAction {
+            rendicionRepository.deleteReport(report.id, user.id)
+            currentReportId = ""
+            currentScreen = "home"
+            setNotice("✓ Rendición eliminada localmente")
+            reload()
+
+            viewModelScope.launch {
+                try {
+                    val response = rendicionRepository.deleteRemoteReport(report.id)
+                    if (response.isSuccessful) {
+                        setNotice("✓ Rendición eliminada del servidor (DELETE)")
+                        reload()
+                    } else {
+                        setNotice("⚠️ Rendición eliminada localmente, pero el servidor rechazó la eliminación (${response.code()})")
+                        reload()
+                    }
+                } catch (e: Exception) {
+                    setNotice("⚠️ Rendición eliminada localmente. Sin conexión con el servidor.")
+                    reload()
                 }
             }
         }
@@ -478,7 +592,7 @@ class MainViewModel(
         notes: String,
         rate: Double
     ) {
-        gastoRepository.addExpense(
+        val expenseId = gastoRepository.addExpense(
             report = report,
             category = category,
             amount = amount,
@@ -490,9 +604,62 @@ class MainViewModel(
             notes = notes,
             rate = rate
         )
-        setNotice("Gasto registrado correctamente")
+        setNotice("Gasto registrado correctamente en SQLite local")
         reload()
         currentScreen = "detail"
+
+        viewModelScope.launch {
+            try {
+                val expense = gastoRepository.getExpenseById(expenseId)
+                if (expense != null) {
+                    val checkRes = gastoRepository.getRemoteExpenseById(expenseId)
+                    val createRes = if (checkRes.isSuccessful) {
+                        checkRes
+                    } else {
+                        gastoRepository.createRemoteExpense(expense)
+                    }
+
+                    if (createRes.isSuccessful) {
+                        if (receipt.isNotBlank()) {
+                            val file = File(receipt)
+                            if (file.exists() && file.length() > 0) {
+                                gastoRepository.uploadReceipt(expenseId, file)
+                            }
+                        }
+                        setNotice("✓ Gasto creado y sincronizado con el servidor (POST)")
+                        reload()
+                    } else {
+                        setNotice("⚠️ Gasto guardado localmente, pendiente de sincronización remota (${createRes.code()})")
+                        reload()
+                    }
+                }
+            } catch (e: Exception) {
+                setNotice("⚠️ Gasto guardado localmente. Sin conexión con el servidor.")
+                reload()
+            }
+        }
+    }
+
+    fun downloadReceiptFromServer(expense: Expense, context: Context, onComplete: (String) -> Unit) {
+        viewModelScope.launch {
+            try {
+                val res = gastoRepository.getReceiptFromServer(expense.id)
+                if (res.isSuccessful && res.body() != null) {
+                    val bytes = res.body()!!.bytes()
+                    if (bytes.isNotEmpty()) {
+                        val file = File(context.filesDir, "receipts/remote_${expense.id}.jpg")
+                        file.parentFile?.mkdirs()
+                        file.writeBytes(bytes)
+                        gastoRepository.updateExpenseReceiptPathDirectly(expense.id, file.absolutePath)
+                        reload()
+                        onComplete(file.absolutePath)
+                        return@launch
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            onComplete("")
+        }
     }
 
     fun updateExpense(
@@ -533,6 +700,43 @@ class MainViewModel(
         runAction {
             gastoRepository.updateExpenseReceipt(report, expenseId, receiptPath, user.id)
         }
+
+        if (receiptPath.isNotBlank()) {
+            viewModelScope.launch {
+                try {
+                    val file = File(receiptPath)
+                    if (file.exists() && file.length() > 0) {
+                        val response = gastoRepository.uploadReceipt(expenseId, file)
+                        if (response.isSuccessful) {
+                            setNotice("✓ Comprobante sincronizado con el servidor (Multipart)")
+                            reload()
+                        } else {
+                            setNotice("⚠️ Comprobante guardado localmente, pendiente de sincronización (${response.code()})")
+                            reload()
+                        }
+                    }
+                } catch (e: Exception) {
+                    setNotice("⚠️ Comprobante guardado localmente. Sin conexión con el servidor.")
+                    reload()
+                }
+            }
+        } else {
+            viewModelScope.launch {
+                try {
+                    val response = gastoRepository.deleteReceipt(expenseId)
+                    if (response.isSuccessful) {
+                        setNotice("✓ Comprobante eliminado también en el servidor")
+                        reload()
+                    } else {
+                        setNotice("⚠️ Comprobante eliminado localmente. Eliminación pendiente en servidor (${response.code()})")
+                        reload()
+                    }
+                } catch (e: Exception) {
+                    setNotice("⚠️ Comprobante eliminado localmente. Sin conexión con el servidor.")
+                    reload()
+                }
+            }
+        }
     }
 
     fun deleteExpense(report: Report, expenseId: String) {
@@ -544,31 +748,102 @@ class MainViewModel(
 
 
     fun submitReport(report: Report) {
-        runAction {
-            // Primero registra el envío en SQLite
-            rendicionRepository.submit(report)
+        try {
+            val expenses = gastoRepository.getExpenses(report.id)
+            require(expenses.isNotEmpty()) { "Ingrese al menos un gasto" }
+            require(expenses.all { it.receiptPath.isNotBlank() && File(it.receiptPath).exists() }) {
+                "No puedes enviar esta rendición porque tiene gastos sin comprobante. Adjunta nuevamente los comprobantes faltantes"
+            }
 
-            // Recupera la rendición actualizada
-            val updatedReport = rendicionRepository
-                .getReports()
-                .firstOrNull { it.id == report.id }
+            if (report.state == "BORRADOR") {
+                rendicionRepository.submit(report)
+            } else if (report.state != "ENVIO_PENDIENTE") {
+                noticeMessage = "La rendición no se encuentra en estado válido para envío"
+                return
+            }
+            noticeMessage = "Verificando sincronización de rendición y gastos con el servidor..."
+            reload()
+        } catch (e: Exception) {
+            noticeMessage = e.message ?: "No se pudo preparar el envío"
+            return
+        }
 
-            if (updatedReport == null) {
-                noticeMessage = "Rendición enviada localmente, pero no se pudo preparar la sincronización."
-            } else {
-                viewModelScope.launch {
-                    try {
-                        val response = rendicionRepository.syncReport(updatedReport)
+        val updatedReport = rendicionRepository
+            .getReports()
+            .firstOrNull { it.id == report.id } ?: report
 
-                        noticeMessage = if (response.isSuccessful) {
-                            "Rendición enviada y sincronizada correctamente."
-                        } else {
-                            "Rendición pendiente de sincronización. Error: ${response.code()}"
+        viewModelScope.launch {
+            try {
+                // 1. Asegurar que la rendición existe en el backend antes de sincronizar sus gastos
+                val checkReportRes = rendicionRepository.getRemoteReportById(updatedReport.id)
+                if (checkReportRes.code() == 404) {
+                    val createReportRes = rendicionRepository.createRemoteReport(
+                        updatedReport.copy(state = "BORRADOR")
+                    )
+                    if (!createReportRes.isSuccessful) {
+                        noticeMessage = "⚠️ Rendición guardada localmente, pero falló la sincronización inicial de la rendición (POST error ${createReportRes.code()})."
+                        reload()
+                        return@launch
+                    }
+                } else if (!checkReportRes.isSuccessful) {
+                    noticeMessage = "⚠️ No se pudo verificar la rendición en el servidor (HTTP ${checkReportRes.code()}). Envío detenido."
+                    reload()
+                    return@launch
+                }
+
+                // 2. Sincronizar todos los gastos locales y sus comprobantes
+                val localExpenses = gastoRepository.getExpenses(updatedReport.id)
+                for (exp in localExpenses) {
+                    val checkExpRes = gastoRepository.getRemoteExpenseById(exp.id)
+                    if (checkExpRes.code() == 404) {
+                        val createExpRes = gastoRepository.createRemoteExpense(exp)
+                        if (!createExpRes.isSuccessful) {
+                            noticeMessage = "⚠️ No se pudo sincronizar el gasto '${exp.provider}' con el servidor (POST error ${createExpRes.code()}). Envío detenido."
+                            reload()
+                            return@launch
                         }
-                    } catch (e: Exception) {
-                        noticeMessage = "Rendición enviada localmente. Sin conexión con el servidor."
+                    } else if (!checkExpRes.isSuccessful) {
+                        noticeMessage = "⚠️ No se pudo verificar el gasto '${exp.provider}' en el servidor (HTTP ${checkExpRes.code()}). Envío detenido."
+                        reload()
+                        return@launch
+                    }
+
+                    if (exp.receiptPath.isNotBlank()) {
+                        val receiptFile = File(exp.receiptPath)
+                        if (receiptFile.exists() && receiptFile.length() > 0) {
+                            val uploadRes = gastoRepository.uploadReceipt(exp.id, receiptFile)
+                            if (!uploadRes.isSuccessful) {
+                                noticeMessage = "⚠️ No se pudo subir el comprobante del gasto '${exp.provider}' al servidor (Multipart error ${uploadRes.code()}). Envío detenido."
+                                reload()
+                                return@launch
+                            }
+                        } else {
+                            noticeMessage = "⚠️ El comprobante físico del gasto '${exp.provider}' no existe localmente. Envío detenido."
+                            reload()
+                            return@launch
+                        }
                     }
                 }
+
+                // 3. Cambiar el estado en el servidor solo con el endpoint específico de envío
+                val response = rendicionRepository.sendRemoteReport(updatedReport.id)
+                if (response.code() == 200) {
+                    rendicionRepository.updateReportState(report.id, "PENDIENTE_JEFATURA")
+                    noticeMessage = "✓ Rendición y todos sus gastos sincronizados correctamente con Jefatura."
+                    reload()
+                } else if (response.code() == 409) {
+                    noticeMessage = "⚠️ El servidor rechazó el envío (409): la rendición debe estar en BORRADOR y cumplir las validaciones. No se cambió el estado local."
+                    reload()
+                } else if (response.code() == 404) {
+                    noticeMessage = "⚠️ El servidor no encontró la rendición al enviarla (404). No se cambió el estado local."
+                    reload()
+                } else {
+                    noticeMessage = "⚠️ Falló el envío de la rendición (HTTP ${response.code()}). No se cambió el estado local."
+                    reload()
+                }
+            } catch (e: Exception) {
+                noticeMessage = "⚠️ Sin conexión con el servidor. La rendición continúa pendiente de sincronización; puedes reintentar el envío."
+                reload()
             }
         }
     }
@@ -581,39 +856,205 @@ class MainViewModel(
     }
 
     fun approveOrReject(report: Report, decision: String, reason: String) {
-        val user = currentUser ?: return
-        runAction {
-            rendicionRepository.decide(report, user.id, decision, reason)
+        val user = currentUser
+
+        if (user == null || user.rol != "JEFATURA") {
+            setNotice("Acceso denegado: función exclusiva para Jefatura")
+            return
+        }
+
+        if (report.state != "PENDIENTE_JEFATURA") {
+            setNotice("Esta rendición ya no está pendiente de revisión")
+            return
+        }
+
+        if (isSubmittingDecision) return
+
+        val action = when (decision) {
+            "APROBADO_JEFATURA" -> "APROBAR"
+            "OBSERVADO" -> "OBSERVAR"
+            "RECHAZADO" -> "RECHAZAR"
+            else -> {
+                setNotice("Decisión no válida")
+                return
+            }
+        }
+
+        if ((action == "OBSERVAR" || action == "RECHAZAR") && reason.isBlank()) {
+            setNotice("Debes ingresar un motivo para esta decisión")
+            return
+        }
+
+        viewModelScope.launch {
+            isSubmittingDecision = true
+
+            try {
+                val response = rendicionRepository.submitRemoteDecision(
+                    reportId = report.id,
+                    action = action,
+                    reason = reason.trim().ifBlank { null },
+                    actor = user.id
+                )
+
+                if (response.isSuccessful && response.body() != null) {
+                    rendicionRepository.decide(
+                        report,
+                        user.id,
+                        decision,
+                        reason
+                    )
+
+                    setNotice("✓ Decisión registrada correctamente en el servidor")
+                    loadPendingReportsForJefatura()
+                    reload()
+                } else {
+                    setNotice(
+                        "No se pudo registrar la decisión en el servidor. Error ${response.code()}. La rendición sigue pendiente."
+                    )
+                }
+            } catch (e: Exception) {
+                setNotice(
+                    "Error de conexión. La decisión no se registró y la rendición sigue pendiente."
+                )
+            } finally {
+                isSubmittingDecision = false
+            }
         }
     }
+
+
+
+    fun loadDecisionHistory(reportId: String) {
+        viewModelScope.launch {
+            try {
+                decisionHistory = rendicionRepository.getRemoteDecisionHistory(reportId)
+            } catch (e: Exception) {
+                decisionHistory = emptyList()
+                setNotice("No se pudo cargar el historial de decisiones")
+            }
+        }
+    }
+
+
 
     fun finalApprove(report: Report) {
         val user = currentUser ?: return
-        runAction {
-            rendicionRepository.finalApprove(report, user.id)
+
+        if (user.rol != "FINANZAS") {
+            noticeMessage = "Acceso denegado: función exclusiva para Finanzas"
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                // 1. Consultar primero el estado real en el servidor.
+                val remoteResponse =
+                    rendicionRepository.getRemoteReportById(report.id)
+
+                if (!remoteResponse.isSuccessful || remoteResponse.body() == null) {
+                    noticeMessage = "No se pudo consultar el estado en el servidor"
+                    return@launch
+                }
+
+                val remoteReport = remoteResponse.body()!!
+
+                // 2. Si ya está aprobada, actualizar SQLite y no repetir la operación.
+                if (remoteReport.state == "APROBADO_FINANZAS") {
+                    rendicionRepository.updateReportState(
+                        report.id,
+                        "APROBADO_FINANZAS"
+                    )
+                    noticeMessage = "Esta rendición ya tiene aprobación final"
+                    reload()
+                    return@launch
+                }
+
+                // 3. Solo permitir la aprobación desde el estado correcto.
+                if (remoteReport.state != "APROBADO_JEFATURA") {
+                    rendicionRepository.updateReportState(
+                        report.id,
+                        remoteReport.state
+                    )
+                    noticeMessage =
+                        "No se puede aprobar. Estado actual: ${remoteReport.state}"
+                    reload()
+                    return@launch
+                }
+
+                // 4. Enviar la aprobación al backend.
+                val response = rendicionRepository.submitRemoteFinanceApproval(
+                    reportId = report.id,
+                    responsible = user.id
+                )
+
+                if (response.isSuccessful && response.body() != null) {
+                    rendicionRepository.updateReportState(
+                        report.id,
+                        "APROBADO_FINANZAS"
+                    )
+                    noticeMessage = "Aprobación final registrada correctamente"
+                    reload()
+                } else if (response.code() == 409) {
+                    // Si otra operación cambió el estado, sincronizarlo.
+                    val latest = rendicionRepository.getRemoteReportById(report.id)
+
+                    if (latest.isSuccessful && latest.body() != null) {
+                        rendicionRepository.updateReportState(
+                            report.id,
+                            latest.body()!!.state
+                        )
+                    }
+
+                    noticeMessage = "La rendición ya fue procesada. Se actualizó su estado."
+                    reload()
+                } else {
+                    noticeMessage = "No se pudo aprobar: HTTP ${response.code()}"
+                }
+
+            } catch (e: Exception) {
+                noticeMessage = e.message ?: "Error al conectar con el servidor"
+            }
         }
     }
+
+
+
 
     fun recordPayment(report: Report, amount: Long, reference: String) {
         val user = currentUser ?: return
-        runAction {
-            rendicionRepository.recordPayment(report, user.id, amount, reference)
+
+        if (amount <= 0 || reference.isBlank()) {
+            noticeMessage = "Ingresa un monto y una referencia válidos"
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val response = rendicionRepository.submitRemotePayment(
+                    reportId = report.id,
+                    amount = amount,
+                    reference = reference,
+                    responsible = user.id
+                )
+
+                if (response.isSuccessful && response.body() != null) {
+                    rendicionRepository.recordPayment(
+                        report,
+                        user.id,
+                        amount,
+                        reference
+                    )
+                    noticeMessage = "Pago registrado correctamente"
+                    reload()
+                } else {
+                    noticeMessage = "No se pudo registrar el pago: HTTP ${response.code()}"
+                }
+            } catch (e: Exception) {
+                noticeMessage = e.message ?: "Error al conectar con el servidor"
+            }
         }
     }
 
-    fun isPaid(reportId: String): Boolean {
-        return rendicionRepository.isPaid(reportId)
-    }
-
-    fun getAuditEvents(): List<AuditEvent> {
-        return auditoriaRepository.getAuditEvents()
-    }
-
-    fun logExport(count: Int) {
-        val user = currentUser ?: return
-        rendicionRepository.logExport(user.id, count)
-        reload()
-    }
 
     class Factory(private val context: Context) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
