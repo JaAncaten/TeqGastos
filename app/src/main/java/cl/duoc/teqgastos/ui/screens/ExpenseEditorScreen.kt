@@ -19,6 +19,7 @@ import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.categories
 import cl.duoc.teqgastos.model.paymentMethods
 import cl.duoc.teqgastos.ui.components.ChoiceDropdown
+import cl.duoc.teqgastos.utils.Validations
 import cl.duoc.teqgastos.utils.money
 import java.io.File
 import java.text.SimpleDateFormat
@@ -74,6 +75,8 @@ fun ExpenseEditorScreen(
         }
 
     val amountLong = amountStr.toLongOrNull() ?: 0L
+    val currentCap = Validations.getCategoryCap(category)
+    val isOverCap = amountLong > currentCap
 
     Column(
         Modifier
@@ -87,7 +90,15 @@ fun ExpenseEditorScreen(
             fontWeight = FontWeight.Bold
         )
 
-        ChoiceDropdown("Categoría", category, categories) { category = it }
+        Column {
+            ChoiceDropdown("Categoría", category, categories) { category = it }
+            Text(
+                text = "Tope máximo permitido para $category: ${money(currentCap)} CLP",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 4.dp, top = 2.dp)
+            )
+        }
 
         // Campo de Monto en Pesos Chilenos ($ CLP)
         Column {
@@ -98,10 +109,20 @@ fun ExpenseEditorScreen(
                 prefix = { Text("$ ") },
                 suffix = { Text("CLP") },
                 singleLine = true,
+                isError = isOverCap,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 modifier = Modifier.fillMaxWidth()
             )
-            if (amountLong > 0) {
+
+            if (isOverCap) {
+                Text(
+                    text = "⚠️ El monto (${money(amountLong)}) supera el tope máximo de ${money(currentCap)} CLP permitido para $category",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(top = 4.dp, start = 4.dp)
+                )
+            } else if (amountLong > 0) {
                 Text(
                     text = "Monto a registrar: ${money(amountLong)} CLP",
                     style = MaterialTheme.typography.labelMedium,
@@ -182,6 +203,7 @@ fun ExpenseEditorScreen(
             onClick = {
                 try {
                     require(amountLong > 0) { "El monto debe ser mayor a $0 CLP" }
+                    require(!isOverCap) { "El monto (${money(amountLong)}) supera el tope máximo de ${money(currentCap)} CLP para $category" }
                     require(provider.isNotBlank()) { "Ingrese el nombre del proveedor" }
                     require(date.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) { "Fecha inválida (usar formato AAAA-MM-DD)" }
                     val parsedRate = if (currency == "CLP") 1.0 else rateStr.toDoubleOrNull() ?: 0.0
@@ -202,6 +224,7 @@ fun ExpenseEditorScreen(
                     setNotice(e.message ?: "No se pudo guardar el gasto")
                 }
             },
+            enabled = !isOverCap,
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(if (isEditing) "Guardar cambios" else "Guardar gasto en CLP")

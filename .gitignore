@@ -1,4 +1,23 @@
-# Project exclude paths
-/.gradle/
-/app/build/
-/build/
+
+# Gradle
+.gradle/
+build/
+**/build/
+
+# Android Studio
+.idea/
+*.iml
+
+# Configuracion local
+local.properties
+.env
+.env.*
+
+# Archivos temporales
+*.log
+.DS_Store
+Thumbs.db
+
+# APK y archivos generados
+*.apk
+*.aab

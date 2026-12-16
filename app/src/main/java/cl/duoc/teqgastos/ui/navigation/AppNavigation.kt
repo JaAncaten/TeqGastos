@@ -259,8 +259,10 @@ fun AppNavigation(viewModel: MainViewModel) {
                             "audit" -> AuditScreen(auditEvents = viewModel.getAuditEvents())
 
                             "export" -> {
-                                val approvedReports = viewModel.getReports().filter { it.state == "APROBADO_FINANZAS" }
+                                val allReports = viewModel.getReports()
+                                val approvedReports = allReports.filter { it.state == "APROBADO_FINANZAS" }
                                 ExportScreen(
+                                    allReports = allReports,
                                     approvedReports = approvedReports,
                                     getExpensesForReport = { viewModel.getExpenses(it) },
                                     selectedCurrencies = viewModel.selectedCurrencies,
@@ -268,9 +270,16 @@ fun AppNavigation(viewModel: MainViewModel) {
                                     ratesMap = viewModel.ratesMap,
                                     isFetchingRates = viewModel.isFetchingRates,
                                     missingRatesWarning = viewModel.missingRatesWarning,
-                                    onFetchRates = { viewModel.fetchRatesForApprovedReports(approvedReports) },
+                                    onFetchRates = { reportsToFetch -> viewModel.fetchRatesForApprovedReports(reportsToFetch) },
                                     onDismissWarning = { viewModel.dismissMissingRatesWarning() },
-                                    onLogExport = { viewModel.logExport(it) },
+                                    exportedReportIds = viewModel.exportedReportIdsSet,
+                                    exportHistoryRecords = viewModel.exportHistoryRecords,
+                                    onRecordExportBatch = { mode, reportsToExport, fileName ->
+                                        viewModel.recordExportBatch(mode, reportsToExport, fileName)
+                                    },
+                                    onConfirmExportImported = { exportId -> viewModel.confirmExportImported(exportId) },
+                                    selectedTab = viewModel.exportSelectedTab,
+                                    onSelectTab = { viewModel.setExportTab(it) },
                                     setNotice = { viewModel.setNotice(it) }
                                 )
                             }

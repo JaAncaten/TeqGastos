@@ -20,6 +20,7 @@ import cl.duoc.teqgastos.model.AuditEvent
 import cl.duoc.teqgastos.model.AuthResult
 import cl.duoc.teqgastos.model.EconomicRate
 import cl.duoc.teqgastos.model.Expense
+import cl.duoc.teqgastos.model.ExportRecord
 import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.User
 import kotlinx.coroutines.launch
@@ -85,6 +86,25 @@ class MainViewModel(
     var missingRatesWarning by mutableStateOf<List<String>>(emptyList())
         private set
 
+    // Estado del Módulo de Exportación al ERP (3 Pestañas / Modalidades)
+    var exportSelectedTab by mutableIntStateOf(0)
+
+    var exportedReportIdsSet by mutableStateOf<Set<String>>(emptySet())
+        private set
+
+    var exportHistoryRecords by mutableStateOf<List<ExportRecord>>(emptyList())
+        private set
+
+    // Modalidad A: Exportación Normal por Lotes
+    var normalPeriodFilter by mutableStateOf("TODAS_PENDIENTES")
+    var normalStartDate by mutableStateOf("")
+    var normalEndDate by mutableStateOf("")
+
+    // Modalidad B: Exportación Personalizada
+    var customSearchQuery by mutableStateOf("")
+    var customFilterCenter by mutableStateOf("TODOS")
+    var customFilterExportStatus by mutableStateOf("PENDIENTES")
+
     init {
         restoreSession()
     }
@@ -100,6 +120,7 @@ class MainViewModel(
                 currentUser = user
                 currentScreen = "home"
                 noticeMessage = "Sesión restaurada como ${user.nombre}"
+                loadExportData()
             } else {
                 sessionManager.clearSession()
                 currentUser = null
@@ -109,6 +130,19 @@ class MainViewModel(
             currentUser = null
             currentScreen = "login"
         }
+    }
+
+    fun loadExportData() {
+        try {
+            exportedReportIdsSet = rendicionRepository.getExportedReportIds()
+            exportHistoryRecords = rendicionRepository.getExportRecords()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun setExportTab(index: Int) {
+        exportSelectedTab = index
+        loadExportData()
     }
 
     fun onLoginEmailChange(newEmail: String) {
@@ -154,6 +188,7 @@ class MainViewModel(
                 loginPassword = ""
                 loginError = ""
                 noticeMessage = "Sesión iniciada correctamente"
+                loadExportData()
             }
             is AuthResult.Error -> {
                 loginError = result.message
@@ -181,6 +216,7 @@ class MainViewModel(
         } else {
             currentUser = user
             currentScreen = "home"
+            loadExportData()
         }
     }
 
@@ -217,7 +253,6 @@ class MainViewModel(
             val newRatesMap = ratesMap.toMutableMap()
             val missingList = mutableListOf<String>()
 
-            // Recolectar todas las fechas de gastos de las rendiciones aprobadas
             val allExpenses = approvedReports.flatMap { getExpenses(it.id) }
             val dates = allExpenses.map { it.expenseDate }.distinct()
 
@@ -239,7 +274,6 @@ class MainViewModel(
                 }
             }
 
-            // Asegurar tasa CLP
             for (date in dates) {
                 newRatesMap["CLP_$date"] = EconomicRate("CLP", date, BigDecimal.ONE, "Referencia Base")
             }
@@ -260,8 +294,64 @@ class MainViewModel(
         missingRatesWarning = emptyList()
     }
 
+    /**
+     * Registra de forma atómica en SQLite el lote de exportación generado.
+     */
+    fun recordExportBatch(mode: String, reportsToExport: List<Report>, fileName: String): Boolean {
+        val user = currentUser ?: return false
+        if (reportsToExport.isEmpty()) return false
+
+        val reportIds = reportsToExport.map { it.id }
+        val allExpenses = reportsToExport.flatMap { getExpenses(it.id) }
+        val totalClpSum = allExpenses.sumOf { it.converted }
+
+        val countNum = (exportHistoryRecords.size + 1).toString().padStart(4, '0')
+        val exportCode = "EXP-2026-$countNum"
+        val recordId = "EXP_${System.currentTimeMillis()}"
+
+        val record = ExportRecord(
+            id = recordId,
+            exportCode = exportCode,
+            actor = user.nombre,
+            createdAt = System.currentTimeMillis(),
+            mode = mode,
+            reportCount = reportsToExport.size,
+            expenseCount = allExpenses.size,
+            totalClp = totalClpSum,
+            currencies = selectedCurrencies.joinToString(", "),
+            status = "ARCHIVO_GENERADO",
+            fileName = fileName,
+            reportIds = reportIds
+        )
+
+        val success = rendicionRepository.recordExportBatch(record, reportIds)
+        if (success) {
+            setNotice("✓ Lote $exportCode registrado en el historial de exportaciones ERP")
+            loadExportData()
+            reload()
+        } else {
+            setNotice("⚠️ No se pudo registrar el lote en el historial")
+        }
+        return success
+    }
+
+    /**
+     * Confirma manualmente que una exportación fue importada con éxito al ERP.
+     */
+    fun confirmExportImported(exportId: String): Boolean {
+        val user = currentUser ?: return false
+        val success = rendicionRepository.confirmExportImported(exportId, user.nombre)
+        if (success) {
+            setNotice("✓ Importación al ERP confirmada para el lote seleccionado")
+            loadExportData()
+            reload()
+        } else {
+            setNotice("Error al confirmar la importación al ERP")
+        }
+        return success
+    }
+
     fun navigateTo(screen: String) {
-        // Restricción de navegación según rol
         val user = currentUser
         if (user == null) {
             currentScreen = "login"
@@ -272,6 +362,10 @@ class MainViewModel(
             noticeMessage = "Acceso denegado: Función exclusiva para Finanzas"
             currentScreen = "home"
             return
+        }
+
+        if (screen == "export") {
+            loadExportData()
         }
 
         currentScreen = screen
@@ -324,13 +418,53 @@ class MainViewModel(
         return gastoRepository.getExpenses(reportId)
     }
 
+
     fun createReport(title: String, center: String) {
         val user = currentUser ?: return
+
         runAction {
-            currentReportId = rendicionRepository.createReport(user.id, title, center)
+            // 1. Guardar primero en SQLite
+            val reportId = rendicionRepository.createReport(
+                user.id,
+                title,
+                center
+            )
+
+            currentReportId = reportId
             currentScreen = "detail"
+
+            // 2. Recuperar la rendición recién creada
+            val report = rendicionRepository
+                .getReports(user.id)
+                .firstOrNull { it.id == reportId }
+
+            if (report == null) {
+                setNotice("Rendición guardada localmente, pero no se pudo preparar el envío")
+                return@runAction
+            }
+
+            // 3. Enviar la rendición al backend
+            viewModelScope.launch {
+                try {
+                    val response = rendicionRepository.syncReport(report)
+
+                    if (response.isSuccessful) {
+                        setNotice("Rendición guardada y sincronizada con el servidor")
+                    } else {
+                        setNotice(
+                            "Rendición guardada localmente. Error del servidor: ${response.code()}"
+                        )
+                    }
+
+                } catch (e: Exception) {
+                    setNotice(
+                        "Rendición guardada localmente. No se pudo conectar con el servidor."
+                    )
+                }
+            }
         }
     }
+
 
     fun addExpense(
         report: Report,
@@ -408,11 +542,37 @@ class MainViewModel(
         }
     }
 
+
     fun submitReport(report: Report) {
         runAction {
+            // Primero registra el envío en SQLite
             rendicionRepository.submit(report)
+
+            // Recupera la rendición actualizada
+            val updatedReport = rendicionRepository
+                .getReports()
+                .firstOrNull { it.id == report.id }
+
+            if (updatedReport == null) {
+                noticeMessage = "Rendición enviada localmente, pero no se pudo preparar la sincronización."
+            } else {
+                viewModelScope.launch {
+                    try {
+                        val response = rendicionRepository.syncReport(updatedReport)
+
+                        noticeMessage = if (response.isSuccessful) {
+                            "Rendición enviada y sincronizada correctamente."
+                        } else {
+                            "Rendición pendiente de sincronización. Error: ${response.code()}"
+                        }
+                    } catch (e: Exception) {
+                        noticeMessage = "Rendición enviada localmente. Sin conexión con el servidor."
+                    }
+                }
+            }
         }
     }
+
 
     fun demoDeliver(reportId: String) {
         runAction {

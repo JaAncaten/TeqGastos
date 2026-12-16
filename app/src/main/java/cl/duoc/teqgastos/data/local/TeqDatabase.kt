@@ -8,12 +8,14 @@ import cl.duoc.teqgastos.model.AuditEvent
 import cl.duoc.teqgastos.model.AuthResult
 import cl.duoc.teqgastos.model.EconomicRate
 import cl.duoc.teqgastos.model.Expense
+import cl.duoc.teqgastos.model.ExportRecord
 import cl.duoc.teqgastos.model.Report
 import cl.duoc.teqgastos.model.User
 import cl.duoc.teqgastos.model.categories
 import cl.duoc.teqgastos.model.demoUsersSeed
 import cl.duoc.teqgastos.model.paymentMethods
 import cl.duoc.teqgastos.utils.SecurityUtils
+import cl.duoc.teqgastos.utils.Validations
 import cl.duoc.teqgastos.utils.money
 import java.io.File
 import java.math.BigDecimal
@@ -21,13 +23,19 @@ import java.util.UUID
 
 /**
  * Helper de SQLite para la base de datos local "teqgastos.db".
- * Mantiene la persistencia de usuarios, rendiciones, gastos, auditorías, pagos, exportaciones e indicadores económicos.
+ * Mantiene la persistencia de usuarios, rendiciones, gastos, auditorías, pagos, exportaciones, historial e indicadores económicos.
  */
 class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, null, DATABASE_VERSION) {
 
     companion object {
         const val DATABASE_NAME = "teqgastos.db"
-        const val DATABASE_VERSION = 3
+        const val DATABASE_VERSION = 4
+    }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        // Activa la verificación estricta de claves foráneas y cascadas en SQLite
+        db.setForeignKeyConstraintsEnabled(true)
     }
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -35,14 +43,19 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         db.execSQL("CREATE TABLE expenses(id TEXT PRIMARY KEY,reportId TEXT NOT NULL,owner TEXT NOT NULL,category TEXT NOT NULL,amount INTEGER NOT NULL,currency TEXT NOT NULL,provider TEXT NOT NULL,expenseDate TEXT NOT NULL,paymentMethod TEXT NOT NULL,receiptPath TEXT NOT NULL,state TEXT NOT NULL,syncState TEXT NOT NULL,sourceKey TEXT UNIQUE,rate REAL NOT NULL,converted INTEGER NOT NULL,notes TEXT NOT NULL)")
         db.execSQL("CREATE TABLE audits(id INTEGER PRIMARY KEY AUTOINCREMENT,detail TEXT NOT NULL,actor TEXT NOT NULL,time INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE payments(id TEXT PRIMARY KEY,reportId TEXT UNIQUE NOT NULL,amount INTEGER NOT NULL,reference TEXT NOT NULL,actor TEXT NOT NULL,createdAt INTEGER NOT NULL)")
-        db.execSQL("CREATE TABLE exports(id TEXT PRIMARY KEY,actor TEXT NOT NULL,createdAt INTEGER NOT NULL,reportCount INTEGER NOT NULL)")
         db.execSQL("CREATE TABLE users(id TEXT PRIMARY KEY,nombre TEXT NOT NULL,email TEXT UNIQUE NOT NULL,passwordHash TEXT NOT NULL,salt TEXT NOT NULL,rol TEXT NOT NULL,equipo TEXT NOT NULL,activo INTEGER NOT NULL DEFAULT 1)")
         db.execSQL("CREATE TABLE economic_rates(code TEXT NOT NULL,date TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,fetchedAt INTEGER NOT NULL,PRIMARY KEY(code, date))")
+
+        // Tablas para historial de exportaciones al ERP con restricción de unicidad para evitar duplicados (Versión 4)
+        db.execSQL("CREATE TABLE exports(id TEXT PRIMARY KEY,exportCode TEXT UNIQUE NOT NULL,actor TEXT NOT NULL,createdAt INTEGER NOT NULL,mode TEXT NOT NULL,reportCount INTEGER NOT NULL,expenseCount INTEGER NOT NULL,totalClp INTEGER NOT NULL,currencies TEXT NOT NULL,status TEXT NOT NULL,fileName TEXT NOT NULL,confirmedBy TEXT NOT NULL DEFAULT '',confirmedAt INTEGER NOT NULL DEFAULT 0)")
+        db.execSQL("CREATE TABLE export_items(id INTEGER PRIMARY KEY AUTOINCREMENT,exportId TEXT NOT NULL,reportId TEXT UNIQUE NOT NULL,FOREIGN KEY(exportId) REFERENCES exports(id) ON DELETE CASCADE)")
 
         db.execSQL("CREATE INDEX ix_expenses_report ON expenses(reportId)")
         db.execSQL("CREATE INDEX ix_reports_owner ON reports(owner)")
         db.execSQL("CREATE INDEX ix_users_email ON users(email)")
         db.execSQL("CREATE INDEX ix_economic_rates ON economic_rates(code, date)")
+        db.execSQL("CREATE INDEX ix_export_items_report ON export_items(reportId)")
+        db.execSQL("CREATE INDEX ix_export_items_export ON export_items(exportId)")
 
         seedUsers(db)
     }
@@ -56,6 +69,20 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         if (oldVersion < 3) {
             db.execSQL("CREATE TABLE IF NOT EXISTS economic_rates(code TEXT NOT NULL,date TEXT NOT NULL,value TEXT NOT NULL,source TEXT NOT NULL,fetchedAt INTEGER NOT NULL,PRIMARY KEY(code, date))")
             db.execSQL("CREATE INDEX IF NOT EXISTS ix_economic_rates ON economic_rates(code, date)")
+        }
+        if (oldVersion < 4) {
+            // Migración no destructiva de registros legacy de la tabla 'exports' v1/v2/v3 a v4
+            db.execSQL("CREATE TABLE IF NOT EXISTS exports_v4(id TEXT PRIMARY KEY,exportCode TEXT UNIQUE NOT NULL,actor TEXT NOT NULL,createdAt INTEGER NOT NULL,mode TEXT NOT NULL,reportCount INTEGER NOT NULL,expenseCount INTEGER NOT NULL,totalClp INTEGER NOT NULL,currencies TEXT NOT NULL,status TEXT NOT NULL,fileName TEXT NOT NULL,confirmedBy TEXT NOT NULL DEFAULT '',confirmedAt INTEGER NOT NULL DEFAULT 0)")
+            try {
+                db.execSQL("INSERT OR IGNORE INTO exports_v4 (id, exportCode, actor, createdAt, mode, reportCount, expenseCount, totalClp, currencies, status, fileName, confirmedBy, confirmedAt) SELECT id, 'EXP-LEGACY-' || id, actor, createdAt, 'LEGACY', reportCount, 0, 0, 'CLP', 'ARCHIVO_GENERADO', 'exportacion_legacy.csv', '', 0 FROM exports")
+                db.execSQL("DROP TABLE IF EXISTS exports")
+            } catch (_: Exception) {
+            }
+            db.execSQL("ALTER TABLE exports_v4 RENAME TO exports")
+
+            db.execSQL("CREATE TABLE IF NOT EXISTS export_items(id INTEGER PRIMARY KEY AUTOINCREMENT,exportId TEXT NOT NULL,reportId TEXT UNIQUE NOT NULL,FOREIGN KEY(exportId) REFERENCES exports(id) ON DELETE CASCADE)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS ix_export_items_report ON export_items(reportId)")
+            db.execSQL("CREATE INDEX IF NOT EXISTS ix_export_items_export ON export_items(exportId)")
         }
     }
 
@@ -218,6 +245,134 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         return null
     }
 
+    /**
+     * Registra de forma atómica (transaccional) un lote de exportación y sus rendiciones asociadas.
+     * Si alguna rendición ya existe en export_items, la restricción UNIQUE arrojará una excepción,
+     * deshaciendo la transacción por completo y retornando false.
+     */
+    fun recordExportBatch(record: ExportRecord, reportIds: List<String>): Boolean {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val cv = ContentValues().apply {
+                put("id", record.id)
+                put("exportCode", record.exportCode)
+                put("actor", record.actor)
+                put("createdAt", record.createdAt)
+                put("mode", record.mode)
+                put("reportCount", record.reportCount)
+                put("expenseCount", record.expenseCount)
+                put("totalClp", record.totalClp)
+                put("currencies", record.currencies)
+                put("status", record.status)
+                put("fileName", record.fileName)
+                put("confirmedBy", record.confirmedBy)
+                put("confirmedAt", record.confirmedAt)
+            }
+            db.insertOrThrow("exports", null, cv)
+
+            for (rId in reportIds) {
+                val itemCv = ContentValues().apply {
+                    put("exportId", record.id)
+                    put("reportId", rId)
+                }
+                db.insertOrThrow("export_items", null, itemCv)
+            }
+
+            db.setTransactionSuccessful()
+            audit(record.actor, "Lote de exportación ERP registrado: ${record.exportCode} (${record.reportCount} rendiciones)")
+            return true
+        } catch (_: Exception) {
+            return false
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Obtiene el historial completo de lotes de exportación generados.
+     */
+    fun getExportRecords(): List<ExportRecord> {
+        val out = mutableListOf<ExportRecord>()
+        readableDatabase.query("exports", null, null, null, null, null, "createdAt DESC")
+            .use { c ->
+                while (c.moveToNext()) {
+                    val expId = c.getString(c.getColumnIndexOrThrow("id")) ?: ""
+                    val reportIds = mutableListOf<String>()
+                    readableDatabase.query(
+                        "export_items",
+                        arrayOf("reportId"),
+                        "exportId = ?",
+                        arrayOf(expId),
+                        null, null, null
+                    ).use { ic ->
+                        while (ic.moveToNext()) {
+                            reportIds.add(ic.getString(0) ?: "")
+                        }
+                    }
+
+                    out.add(
+                        ExportRecord(
+                            id = expId,
+                            exportCode = c.getString(c.getColumnIndexOrThrow("exportCode")) ?: "",
+                            actor = c.getString(c.getColumnIndexOrThrow("actor")) ?: "",
+                            createdAt = c.getLong(c.getColumnIndexOrThrow("createdAt")),
+                            mode = c.getString(c.getColumnIndexOrThrow("mode")) ?: "",
+                            reportCount = c.getInt(c.getColumnIndexOrThrow("reportCount")),
+                            expenseCount = c.getInt(c.getColumnIndexOrThrow("expenseCount")),
+                            totalClp = c.getLong(c.getColumnIndexOrThrow("totalClp")),
+                            currencies = c.getString(c.getColumnIndexOrThrow("currencies")) ?: "",
+                            status = c.getString(c.getColumnIndexOrThrow("status")) ?: "",
+                            fileName = c.getString(c.getColumnIndexOrThrow("fileName")) ?: "",
+                            reportIds = reportIds,
+                            confirmedBy = c.getString(c.getColumnIndexOrThrow("confirmedBy")) ?: "",
+                            confirmedAt = c.getLong(c.getColumnIndexOrThrow("confirmedAt"))
+                        )
+                    )
+                }
+            }
+        return out
+    }
+
+    /**
+     * Comprueba si una rendición específica ya fue incluida en alguna exportación.
+     */
+    fun isReportExported(reportId: String): Boolean {
+        readableDatabase.rawQuery("SELECT 1 FROM export_items WHERE reportId = ?", arrayOf(reportId))
+            .use { return it.moveToFirst() }
+    }
+
+    /**
+     * Retorna el conjunto de IDs de todas las rendiciones que ya han sido exportadas.
+     */
+    fun getExportedReportIds(): Set<String> {
+        val set = mutableSetOf<String>()
+        readableDatabase.rawQuery("SELECT DISTINCT reportId FROM export_items", null)
+            .use { c ->
+                while (c.moveToNext()) {
+                    c.getString(0)?.let { set.add(it) }
+                }
+            }
+        return set
+    }
+
+    /**
+     * Confirms manually that an export batch was imported into ERP.
+     */
+    fun confirmExportImported(exportId: String, actor: String): Boolean {
+        val values = ContentValues().apply {
+            put("status", "IMPORTACION_CONFIRMADA")
+            put("confirmedBy", actor)
+            put("confirmedAt", System.currentTimeMillis())
+        }
+        val rows = writableDatabase.update("exports", values, "id = ?", arrayOf(exportId))
+        if (rows > 0) {
+            audit(actor, "Confirmación manual de importación ERP para lote ID: $exportId")
+            return true
+        }
+        return false
+    }
+
     fun audit(actor: String, info: String) {
         writableDatabase.insert("audits", null, ContentValues().apply {
             put("actor", actor)
@@ -316,6 +471,10 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         require(report.state == "BORRADOR") { "La rendición ya fue enviada" }
         require(category in categories && amount > 0 && provider.isNotBlank() && date.isNotBlank() && method in paymentMethods) { "Campos obligatorios inválidos" }
         require(currency == "CLP" || rate > 0) { "Ingrese un indicador válido" }
+
+        val convertedAmount = if (currency == "CLP") amount else (amount * rate).toLong()
+        val cap = Validations.getCategoryCap(category)
+        require(convertedAmount <= cap) { "El monto (${money(convertedAmount)}) supera el tope máximo de ${money(cap)} CLP para la categoría $category" }
         if (sourceKey.isNotBlank() && expenses().any { it.sourceKey == sourceKey }) throw IllegalArgumentException(
             "Traslado ya importado"
         )
@@ -365,6 +524,8 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
         require(currency == "CLP" || rate > 0) { "Ingrese un indicador de cambio válido" }
 
         val converted = if (currency == "CLP") amount else (amount * rate).toLong()
+        val cap = Validations.getCategoryCap(category)
+        require(converted <= cap) { "El monto (${money(converted)}) supera el tope máximo de ${money(cap)} CLP para la categoría $category" }
         val values = ContentValues().apply {
             put("category", category)
             put("amount", amount)
@@ -530,12 +691,6 @@ class TeqDatabase(context: Context) : SQLiteOpenHelper(context, DATABASE_NAME, n
     }
 
     fun logExport(actor: String, count: Int) {
-        writableDatabase.insert("exports", null, ContentValues().apply {
-            put("id", UUID.randomUUID().toString())
-            put("actor", actor)
-            put("createdAt", System.currentTimeMillis())
-            put("reportCount", count)
-        })
-        audit(actor, "CSV de demostración exportado: $count rendiciones")
+        audit(actor, "CSV exportado: $count rendiciones")
     }
 }
